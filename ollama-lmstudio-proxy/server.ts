@@ -71,6 +71,9 @@ async function lmFetch(paths: string[], init: RequestInit): Promise<globalThis.R
       console.error(`[lm] ${init.method ?? 'GET'} ${url} -> ${response.status}: ${bodyText.slice(0, 400)}`);
       errors.push(errorLine);
     } catch (error) {
+      if (init.signal?.aborted) {
+        throw new Error('client disconnected');
+      }
       const message = error instanceof Error ? error.message : String(error);
       console.error(`[lm] ${init.method ?? 'GET'} ${url} -> error: ${message}`);
       errors.push(`${path} -> ${message}`);
@@ -80,18 +83,85 @@ async function lmFetch(paths: string[], init: RequestInit): Promise<globalThis.R
   throw new Error(`LM Studio request failed. Tried paths: ${errors.join(' | ')}`);
 }
 
-function toMessageArray(prompt: unknown, system: unknown): Array<{ role: string; content: string }> {
-  const messages: Array<{ role: string; content: string }> = [];
+type ContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+type ChatMessage = { role: string; content: string | ContentPart[] };
+
+function guessImageMime(base64: string): string {
+  if (base64.startsWith('iVBOR')) return 'image/png';
+  if (base64.startsWith('R0lG')) return 'image/gif';
+  if (base64.startsWith('UklGR')) return 'image/webp';
+  return 'image/jpeg';
+}
+
+// Ollama sends images as a separate base64 array; OpenAI/LM Studio wants content parts with data URLs
+function toOpenAiContent(text: string, images: unknown): string | ContentPart[] {
+  const list = Array.isArray(images)
+    ? images.filter((item): item is string => typeof item === 'string' && item.length > 0)
+    : [];
+
+  if (list.length === 0) {
+    return text;
+  }
+
+  const parts: ContentPart[] = [];
+  if (text.length > 0) {
+    parts.push({ type: 'text', text });
+  }
+  for (const image of list) {
+    const url = image.startsWith('data:') ? image : `data:${guessImageMime(image)};base64,${image}`;
+    parts.push({ type: 'image_url', image_url: { url } });
+  }
+  return parts;
+}
+
+function toMessageArray(prompt: unknown, system: unknown, images?: unknown): ChatMessage[] {
+  const messages: ChatMessage[] = [];
 
   if (typeof system === 'string' && system.trim().length > 0) {
     messages.push({ role: 'system', content: system });
   }
 
-  if (typeof prompt === 'string') {
-    messages.push({ role: 'user', content: prompt });
+  if (typeof prompt === 'string' || Array.isArray(images)) {
+    messages.push({ role: 'user', content: toOpenAiContent(typeof prompt === 'string' ? prompt : '', images) });
   }
 
   return messages;
+}
+
+function toChatMessage(item: unknown): ChatMessage | null {
+  if (!item || typeof item !== 'object') {
+    return null;
+  }
+
+  const record = item as JsonRecord;
+  const role = record.role;
+  if (typeof role !== 'string') {
+    return null;
+  }
+
+  // already OpenAI-style content parts: pass through
+  if (Array.isArray(record.content)) {
+    return { role, content: record.content as ContentPart[] };
+  }
+
+  const text = typeof record.content === 'string' ? record.content : '';
+  if (text.length === 0 && !Array.isArray(record.images)) {
+    return null;
+  }
+
+  return { role, content: toOpenAiContent(text, record.images) };
+}
+
+// aborts the upstream LM Studio request when the client disconnects before we finish
+function abortOnClientClose(res: ExpressResponse): AbortSignal {
+  const controller = new AbortController();
+  res.on('close', () => {
+    if (!res.writableFinished) {
+      console.warn('[req] client closed connection, aborting LM Studio request');
+      controller.abort();
+    }
+  });
+  return controller.signal;
 }
 
 async function getModels(): Promise<LmModel[]> {
@@ -219,6 +289,12 @@ function asyncHandler(handler: (req: Request, res: ExpressResponse) => Promise<v
       await handler(req, res);
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      console.error(`[err] ${req.method} ${req.originalUrl} -> ${message}`);
+      if (res.headersSent) {
+        // mid-stream failure: we can only close the connection
+        res.end();
+        return;
+      }
       res.status(502).json({ error: message });
     }
   };
@@ -403,14 +479,20 @@ app.post('/api/show', asyncHandler(async (req, res) => {
   });
 }));
 
-app.post('/api/generate', async (req, res) => {
+app.post('/api/generate', asyncHandler(async (req, res) => {
   const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
   const stream = req.body?.stream !== false;
   const now = new Date().toISOString();
 
+  const messages = toMessageArray(req.body?.prompt, req.body?.system, req.body?.images);
+  if (messages.length === 0) {
+    res.status(400).json({ error: 'prompt is required' });
+    return;
+  }
+
   const payload = {
     model,
-    messages: toMessageArray(req.body?.prompt, req.body?.system),
+    messages,
     temperature: typeof req.body?.options?.temperature === 'number' ? req.body.options.temperature : undefined,
     max_tokens: typeof req.body?.options?.num_predict === 'number' ? req.body.options.num_predict : undefined,
     stream
@@ -422,7 +504,8 @@ app.post('/api/generate', async (req, res) => {
       'Content-Type': 'application/json',
       Accept: stream ? 'text/event-stream' : 'application/json'
     },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: abortOnClientClose(res)
   });
 
   if (!stream) {
@@ -447,29 +530,23 @@ app.post('/api/generate', async (req, res) => {
     (piece) => ({ model: model ?? 'unknown', created_at: now, response: piece, done: false }),
     () => ({ model: model ?? 'unknown', created_at: now, response: '', done: true, done_reason: 'stop', context: [] })
   );
-});
+}));
 
-app.post('/api/chat', async (req, res) => {
+app.post('/api/chat', asyncHandler(async (req, res) => {
   const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
   const stream = req.body?.stream !== false;
   const now = new Date().toISOString();
 
   const inputMessages: unknown[] = Array.isArray(req.body?.messages) ? req.body.messages : [];
   const messages = inputMessages
-    .map((item: unknown) => {
-      if (!item || typeof item !== 'object') {
-        return null;
-      }
+    .map(toChatMessage)
+    .filter((item): item is ChatMessage => item !== null);
 
-      const role = (item as JsonRecord).role;
-      const content = (item as JsonRecord).content;
-      if (typeof role !== 'string' || typeof content !== 'string') {
-        return null;
-      }
-
-      return { role, content };
-    })
-    .filter((item: { role: string; content: string } | null): item is { role: string; content: string } => item !== null);
+  if (messages.length === 0) {
+    console.error(`[err] POST /api/chat: no usable messages, raw: ${JSON.stringify(req.body?.messages)?.slice(0, 300)}`);
+    res.status(400).json({ error: 'messages must contain at least one message with content' });
+    return;
+  }
 
   const payload = {
     model,
@@ -485,7 +562,8 @@ app.post('/api/chat', async (req, res) => {
       'Content-Type': 'application/json',
       Accept: stream ? 'text/event-stream' : 'application/json'
     },
-    body: JSON.stringify(payload)
+    body: JSON.stringify(payload),
+    signal: abortOnClientClose(res)
   });
 
   if (!stream) {
@@ -520,7 +598,7 @@ app.post('/api/chat', async (req, res) => {
       done_reason: 'stop'
     })
   );
-});
+}));
 
 app.post('/api/embed', asyncHandler(async (req, res) => {
   const model = typeof req.body?.model === 'string' ? req.body.model : undefined;
@@ -599,6 +677,11 @@ app.use((error: unknown, req: Request, res: ExpressResponse, _next: () => void) 
   const message = error instanceof Error ? error.message : 'Internal server error';
   console.error(`[err] ${req.method} ${req.originalUrl} -> ${message}`);
   res.status(500).json({ error: message });
+});
+
+// last-resort safety net: log instead of letting one bad request kill the whole proxy
+process.on('unhandledRejection', (reason) => {
+  console.error('[fatal] unhandled rejection:', reason);
 });
 
 app.listen(PORT, () => {
